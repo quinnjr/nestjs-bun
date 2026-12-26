@@ -2742,6 +2742,495 @@ describe("BunAdapter", () => {
     });
   });
 
+  describe("constructor server options", () => {
+    it("should apply options passed at construction to the requests it serves", async () => {
+      adapter = new BunAdapter(undefined, { trustProxy: true });
+      adapter.get("/ip", (req, res) => res.json({ ip: req.ip }));
+
+      await adapter.listen(0);
+      const response = await fetch(`${baseUrl()}/ip`, {
+        headers: { "X-Forwarded-For": "203.0.113.7, 10.0.0.1" },
+      });
+
+      expect(await response.json()).toEqual({ ip: "203.0.113.7" });
+    });
+
+    it("should validate options passed at construction", () => {
+      expect(() => new BunAdapter(undefined, { trustProxy: 1 } as never)).toThrow(
+        /trustProxy must be a boolean/
+      );
+    });
+
+    it("should apply serverOptions nested in the NestJS application options", async () => {
+      adapter.initHttpServer({ serverOptions: { trustProxy: true } } as never);
+      adapter.get("/ip", (req, res) => res.json({ ip: req.ip }));
+
+      await adapter.listen(0);
+      const response = await fetch(`${baseUrl()}/ip`, {
+        headers: { "X-Forwarded-For": "203.0.113.7" },
+      });
+
+      expect(await response.json()).toEqual({ ip: "203.0.113.7" });
+    });
+
+    it("should reject a middlewareTimeout that setTimeout would treat as immediate", () => {
+      // A negative or NaN delay fires on the next tick, which would fail every
+      // request that passes through an asynchronous middleware.
+      for (const middlewareTimeout of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+        expect(() => adapter.setServerOptions({ middlewareTimeout })).toThrow(
+          /middlewareTimeout must be a non-negative finite number/
+        );
+      }
+    });
+  });
+
+  describe("middleware path forms emitted by NestJS forRoutes()", () => {
+    /** Mount a middleware on `path` and report which of `requests` it ran for. */
+    const matchedBy = async (path: string, requests: string[]): Promise<string[]> => {
+      const seen: string[] = [];
+      adapter.use(path, (req: ExpressRequest, res: ExpressResponse, next: (err?: unknown) => void) => {
+        seen.push(req.path);
+        next();
+      });
+      adapter.all("/*", (req, res) => res.send("ok"));
+
+      await adapter.listen(0);
+      for (const request of requests) {
+        const response = await fetch(`${baseUrl()}${request}`);
+        expect(response.status).toBe(200);
+      }
+      return seen;
+    };
+
+    it("should run a named wildcard for every path", async () => {
+      expect(await matchedBy("/{*path}", ["/", "/a", "/a/b"])).toEqual(["/", "/a", "/a/b"]);
+    });
+
+    it.each(["/admin/*", "/admin/(.*)", "/admin/{*rest}"])(
+      "should scope %s to the segment, not to the string prefix",
+      async (path) => {
+        // "/administrators" shares the prefix but is a different resource.
+        expect(await matchedBy(path, ["/admin", "/admin/users", "/administrators"])).toEqual([
+          "/admin",
+          "/admin/users",
+        ]);
+      }
+    );
+
+    it("should anchor a trailing $ to exactly that path", async () => {
+      expect(await matchedBy("/api$", ["/api", "/api/users", "/apiary"])).toEqual(["/api"]);
+    });
+  });
+
+  describe("failures inside middleware and error handlers", () => {
+    it("should fail the request when an async middleware rejects", async () => {
+      const handler = vi.fn();
+      adapter.use(async () => {
+        await Promise.resolve();
+        throw new Error("session store down");
+      });
+      adapter.get("/test", handler);
+
+      await adapter.listen(0);
+      const response = await fetch(`${baseUrl()}/test`);
+
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({ statusCode: 500, message: "session store down" });
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    it("should not run error middleware mounted on another path", async () => {
+      const calls: string[] = [];
+      adapter.use(
+        "/admin",
+        (err: unknown, req: ExpressRequest, res: ExpressResponse, next: (err?: unknown) => void) => {
+          calls.push("admin");
+          res.status(500).send("admin");
+        }
+      );
+      adapter.use(
+        "/api",
+        (err: unknown, req: ExpressRequest, res: ExpressResponse, next: (err?: unknown) => void) => {
+          calls.push("api");
+          res.status(502).send((err as Error).message);
+        }
+      );
+      adapter.get("/api/test", () => {
+        throw new Error("upstream failed");
+      });
+
+      await adapter.listen(0);
+      const response = await fetch(`${baseUrl()}/api/test`);
+
+      expect(calls).toEqual(["api"]);
+      expect(response.status).toBe(502);
+      expect(await response.text()).toBe("upstream failed");
+    });
+
+    it("should still answer 500 when a log-only error handler calls a bare next()", async () => {
+      const logged: string[] = [];
+      adapter.use(
+        (err: unknown, req: ExpressRequest, res: ExpressResponse, next: (err?: unknown) => void) => {
+          logged.push((err as Error).message);
+          next();
+        }
+      );
+      adapter.get("/test", () => {
+        throw new Error("original failure");
+      });
+
+      await adapter.listen(0);
+      const response = await fetch(`${baseUrl()}/test`);
+
+      expect(logged).toEqual(["original failure"]);
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({ statusCode: 500, message: "original failure" });
+    });
+
+    it("should still answer 500 when an error handler neither responds nor delegates", async () => {
+      const later = vi.fn();
+      adapter.use(
+        (err: unknown, req: ExpressRequest, res: ExpressResponse, next: (err?: unknown) => void) => {
+          // Forgets both to respond and to call next().
+        }
+      );
+      adapter.use(
+        (err: unknown, req: ExpressRequest, res: ExpressResponse, next: (err?: unknown) => void) => {
+          later();
+          next();
+        }
+      );
+      adapter.get("/test", () => {
+        throw new Error("original failure");
+      });
+
+      await adapter.listen(0);
+      const response = await fetch(`${baseUrl()}/test`);
+
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({ statusCode: 500, message: "original failure" });
+      // Control was never passed on, so the next handler must not run.
+      expect(later).not.toHaveBeenCalled();
+    });
+
+    it("should answer 500 when the not-found handler itself throws", async () => {
+      adapter.setNotFoundHandler(() => {
+        throw new Error("not-found template missing");
+      });
+
+      await adapter.listen(0);
+      const response = await fetch(`${baseUrl()}/no-such-route`);
+
+      expect(response.status).toBe(500);
+      expect(await response.json()).toMatchObject({
+        statusCode: 500,
+        message: "not-found template missing",
+      });
+    });
+
+    it("should give a throwing not-found handler to the configured error handler", async () => {
+      // This is how a NestJS exception filter gets to see its own
+      // NotFoundException.
+      adapter.setNotFoundHandler(() => {
+        throw new Error("Cannot GET /no-such-route");
+      });
+      adapter.setErrorHandler((error, req, res) => {
+        res.status(404).json({ filtered: error.message });
+      });
+
+      await adapter.listen(0);
+      const response = await fetch(`${baseUrl()}/no-such-route`);
+
+      expect(response.status).toBe(404);
+      expect(await response.json()).toEqual({ filtered: "Cannot GET /no-such-route" });
+    });
+  });
+
+  describe("Fastify payload hook failures", () => {
+    /** Register an onError hook that records the error and replies with a 503. */
+    const replyFromOnError = (): string[] => {
+      const reported: string[] = [];
+      adapter.addHook("onError", (req, reply, error, done) => {
+        reported.push(error.message);
+        reply.code(503).send({ handled: error.message });
+        done();
+      });
+      return reported;
+    };
+
+    it("should not ship the success body when a preSerialization hook fails", async () => {
+      adapter.addHook("preSerialization", (req, reply, payload, done) => {
+        done(new Error("redaction failed"));
+      });
+      adapter.get("/secret", (req, res) => res.send("unredacted secret"));
+
+      await adapter.listen(0);
+      const response = await fetch(`${baseUrl()}/secret`);
+
+      expect(response.status).toBe(500);
+      expect(await response.text()).not.toContain("unredacted secret");
+    });
+
+    it.each(["preSerialization", "onSend"] as const)(
+      "should send the reply an onError hook makes for a failed %s hook",
+      async (stage) => {
+        const reported = replyFromOnError();
+        const fail = (
+          req: unknown,
+          reply: unknown,
+          payload: unknown,
+          done: (err?: Error, payload?: unknown) => void
+        ): void => done(new Error(`${stage} failed`));
+        if (stage === "onSend") adapter.addHook("onSend", fail);
+        else adapter.addHook("preSerialization", fail);
+        adapter.get("/secret", (req, res) => res.send("unredacted secret"));
+
+        await adapter.listen(0);
+        const response = await fetch(`${baseUrl()}/secret`);
+
+        expect(reported).toEqual([`${stage} failed`]);
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({ handled: `${stage} failed` });
+      }
+    );
+
+    it("should send the reply an onError hook makes for a route handler throw", async () => {
+      const reported = replyFromOnError();
+      const statuses: number[] = [];
+      adapter.addHook("onResponse", (req, reply, done) => {
+        statuses.push(reply.statusCode);
+        done();
+      });
+      adapter.get("/boom", () => {
+        throw new Error("handler exploded");
+      });
+
+      await adapter.listen(0);
+      const response = await fetch(`${baseUrl()}/boom`);
+
+      expect(reported).toEqual(["handler exploded"]);
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ handled: "handler exploded" });
+      expect(statuses).toEqual([503]);
+    });
+
+    it("should report a failed onSend hook on a 404 and send the onError reply", async () => {
+      const reported = replyFromOnError();
+      adapter.addHook("onSend", (req, reply, payload, done) => {
+        done(new Error("onSend failed on a 404"));
+      });
+
+      await adapter.listen(0);
+      const response = await fetch(`${baseUrl()}/no-such-route`);
+
+      expect(reported).toEqual(["onSend failed on a 404"]);
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ handled: "onSend failed on a 404" });
+    });
+
+    it("should keep the default 404 when onSend fails and nothing handles it", async () => {
+      adapter.addHook("onSend", (req, reply, payload, done) => {
+        done(new Error("onSend failed on a 404"));
+      });
+
+      await adapter.listen(0);
+      const response = await fetch(`${baseUrl()}/no-such-route`);
+
+      expect(response.status).toBe(404);
+      expect(await response.json()).toEqual({ statusCode: 404, message: "Not Found" });
+    });
+  });
+
+  describe("rawBody requested through the body-parser methods", () => {
+    /** Post `raw` and report what the Express and Fastify requests exposed. */
+    const captureRaw = async (raw: string): Promise<{ express?: string; fastify?: string }> => {
+      const seen: { express?: string; fastify?: string } = {};
+      adapter.addHook("preHandler", (req, reply, done) => {
+        seen.fastify = (req as unknown as { rawBody?: Buffer }).rawBody?.toString();
+        done();
+      });
+      adapter.post("/raw", (req, res) => {
+        seen.express = (req as ExpressRequest & { rawBody?: Buffer }).rawBody?.toString();
+        res.send("ok");
+      });
+
+      await adapter.listen(0);
+      await fetch(`${baseUrl()}/raw`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: raw,
+      });
+      return seen;
+    };
+
+    it("should capture for useBodyParser(type, true)", async () => {
+      adapter.useBodyParser("json", true);
+
+      expect(await captureRaw('{"a":  1}')).toEqual({ express: '{"a":  1}', fastify: '{"a":  1}' });
+    });
+
+    it("should capture for registerParserMiddleware(prefix, true)", async () => {
+      adapter.registerParserMiddleware("", true);
+
+      expect(await captureRaw('{"a":  1}')).toEqual({ express: '{"a":  1}', fastify: '{"a":  1}' });
+    });
+
+    it("should not capture when the flag is omitted", async () => {
+      adapter.useBodyParser("json");
+      adapter.registerParserMiddleware();
+
+      expect(await captureRaw('{"a":  1}')).toEqual({ express: undefined, fastify: undefined });
+    });
+  });
+
+  describe("reply", () => {
+    describe("on the ExpressResponse NestJS passes", () => {
+      it("should set the status and serialise an object as JSON", () => {
+        const res = createExpressResponse();
+
+        expect(adapter.reply(res, { id: 7 }, 201)).toBe(res);
+        expect(res._statusCode).toBe(201);
+        expect(res.getHeader("Content-Type")).toBe("application/json");
+        expect(res._body).toBe('{"id":7}');
+      });
+
+      it("should keep the status already on the response when none is given", () => {
+        const res = createExpressResponse();
+        res.status(202);
+
+        adapter.reply(res, "accepted");
+
+        expect(res._statusCode).toBe(202);
+        expect(res._body).toBe("accepted");
+      });
+
+      it("should end the response without a body for null and undefined", () => {
+        for (const body of [null, undefined]) {
+          const res = createExpressResponse();
+
+          adapter.reply(res, body, 204);
+
+          expect(res._ended).toBe(true);
+          expect(res._statusCode).toBe(204);
+          expect(res._body).toBeNull();
+        }
+      });
+
+      it("should send bytes as they are rather than as a JSON object", () => {
+        const res = createExpressResponse();
+        const bytes = new Uint8Array([0, 159, 146, 150]);
+
+        adapter.reply(res, bytes);
+
+        expect(res._body).toBe(bytes);
+        expect(res.getHeader("Content-Type")).toBe("application/octet-stream");
+      });
+    });
+
+    describe("on a native Response", () => {
+      const native = (headers: Record<string, string> = {}): Response => new Response(null, { headers });
+
+      it("should answer with an empty body for null, keeping the headers", async () => {
+        const reply = adapter.reply(native({ "X-Request-Id": "r1" }), null, 204) as Response;
+
+        expect(reply.status).toBe(204);
+        expect(reply.headers.get("X-Request-Id")).toBe("r1");
+        expect(await reply.text()).toBe("");
+      });
+
+      it("should send bytes as octet-stream unless a type is already set", async () => {
+        const bytes = new Uint8Array([1, 2, 3]);
+
+        const untyped = adapter.reply(native(), bytes) as Response;
+        expect(untyped.headers.get("Content-Type")).toBe("application/octet-stream");
+        expect(new Uint8Array(await untyped.arrayBuffer())).toEqual(bytes);
+
+        const typed = adapter.reply(native({ "Content-Type": "image/png" }), bytes) as Response;
+        expect(typed.headers.get("Content-Type")).toBe("image/png");
+      });
+
+      it("should pass a stream through", async () => {
+        const reply = adapter.reply(native(), new Blob(["streamed"]).stream(), 206) as Response;
+
+        expect(reply.status).toBe(206);
+        expect(await reply.text()).toBe("streamed");
+      });
+
+      it("should serialise an object as JSON without replacing a caller's type", async () => {
+        const plain = adapter.reply(native(), { ok: true }) as Response;
+        expect(plain.status).toBe(200);
+        expect(plain.headers.get("Content-Type")).toBe("application/json");
+        expect(await plain.json()).toEqual({ ok: true });
+
+        const problem = adapter.reply(
+          native({ "Content-Type": "application/problem+json" }),
+          { title: "Conflict" },
+          409
+        ) as Response;
+        expect(problem.status).toBe(409);
+        expect(problem.headers.get("Content-Type")).toBe("application/problem+json");
+      });
+    });
+  });
+
+  describe("response helpers on a native Response", () => {
+    // A native Response is immutable once built, so each helper has to return a
+    // copy that keeps everything it was not asked to change.
+    const original = (): Response =>
+      new Response("body", { status: 202, headers: { "X-Request-Id": "r1", "X-Multi": "a" } });
+
+    it("setHeader should replace one header and keep the rest", async () => {
+      const result = adapter.setHeader(original(), "X-Multi", "b");
+
+      expect(result.status).toBe(202);
+      expect(result.headers.get("X-Multi")).toBe("b");
+      expect(result.headers.get("X-Request-Id")).toBe("r1");
+      expect(await result.text()).toBe("body");
+    });
+
+    it("appendHeader should add a value and keep the rest", async () => {
+      const result = adapter.appendHeader(original(), "X-Multi", "b");
+
+      expect(result.status).toBe(202);
+      expect(result.headers.get("X-Multi")).toBe("a, b");
+      expect(result.headers.get("X-Request-Id")).toBe("r1");
+      expect(await result.text()).toBe("body");
+    });
+
+    it("redirect should accept a relative url and keep existing headers", async () => {
+      const result = adapter.redirect(original(), 303, "/login");
+
+      expect(result.status).toBe(303);
+      expect(result.headers.get("Location")).toBe("/login");
+      expect(result.headers.get("X-Request-Id")).toBe("r1");
+      expect(await result.text()).toBe("");
+    });
+  });
+
+  describe("end and getRequestHostname on the objects NestJS passes", () => {
+    it("end should finish the ExpressResponse with the message", () => {
+      const res = createExpressResponse();
+
+      adapter.end(res as unknown as Response, "bye");
+
+      expect(res._ended).toBe(true);
+      expect(res._body).toBe("bye");
+    });
+
+    it("getRequestHostname should use the ExpressRequest's own hostname", () => {
+      const req = { url: "/path", hostname: "api.example.com" } as unknown as Request;
+
+      expect(adapter.getRequestHostname(req)).toBe("api.example.com");
+    });
+
+    it("getRequestHostname should fall back to the Host header without its port", () => {
+      const req = { url: "/path", headers: new Headers({ Host: "api.example.com:8080" }) };
+
+      expect(adapter.getRequestHostname(req as unknown as Request)).toBe("api.example.com");
+      expect(adapter.getRequestHostname({ url: "/path" } as unknown as Request)).toBe("");
+    });
+  });
+
   describe("Bun.serve error callback", () => {
     /**
      * Force an error all the way out of `handleRequest`: the route throws, the
